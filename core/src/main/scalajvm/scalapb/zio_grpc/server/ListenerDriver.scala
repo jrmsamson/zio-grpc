@@ -1,7 +1,7 @@
 package scalapb.zio_grpc.server
 
 import io.grpc.ServerCall.Listener
-import io.grpc.{Status, StatusException}
+import io.grpc.{Metadata, Status, StatusException}
 import zio._
 import zio.stream.{Stream, ZStream}
 import scalapb.zio_grpc.RequestContext
@@ -16,6 +16,29 @@ object ListenerDriver {
       completed = _ => Status.OK
     )
 
+  // The richer error model puts grpc-status-details-bin in the StatusException trailers, and grpc-java stubs send
+  // them. The exception's values replace responseMetadata values of the same key, so the client does not get 2
+  // values for grpc-status-details-bin.
+  private[server] def closeCall(
+      call: ZServerCall[_],
+      ex: Exit[StatusException, Unit],
+      responseMetadata: Metadata
+  ): UIO[Unit] = {
+    val exceptionTrailers = ex.causeOption.flatMap(_.failureOption).flatMap(e => Option(e.getTrailers))
+    val trailers          = exceptionTrailers.fold(responseMetadata) { fromException =>
+      val merged = new Metadata()
+      merged.merge(responseMetadata)
+      fromException.keys().forEach { name =>
+        if (name.endsWith(Metadata.BINARY_HEADER_SUFFIX))
+          merged.discardAll(Metadata.Key.of(name, Metadata.BINARY_BYTE_MARSHALLER))
+        else merged.discardAll(Metadata.Key.of(name, Metadata.ASCII_STRING_MARSHALLER))
+      }
+      merged.merge(fromException)
+      merged
+    }
+    call.close(exitToStatus(ex), trailers).ignore
+  }
+
   def unaryInputListener[Req](
       runtime: Runtime[Any],
       call: ZServerCall[_],
@@ -28,7 +51,7 @@ object ListenerDriver {
       call.request(2) *>
         completed.await *>
         request.await flatMap writeResponse
-    ).onExit(ex => call.close(ListenerDriver.exitToStatus(ex), requestContext.responseMetadata.metadata).ignore)
+    ).onExit(ex => ListenerDriver.closeCall(call, ex, requestContext.responseMetadata.metadata))
       .ignore
       // Why forkDaemon? we need the driver to keep runnning in the background after we return a listener
       // back to grpc-java. If it was just fork, the call to unsafeRun would not return control, so grpc-java
@@ -113,7 +136,7 @@ object ListenerDriver {
 
     (call.request(1) *>
       writeResponse(requestStream))
-      .onExit(ex => call.close(ListenerDriver.exitToStatus(ex), requestContext.responseMetadata.metadata).ignore)
+      .onExit(ex => ListenerDriver.closeCall(call, ex, requestContext.responseMetadata.metadata))
       .ignore
       .forkDaemon
       .map(fiber =>
